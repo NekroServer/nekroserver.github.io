@@ -412,6 +412,30 @@
   .detail-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
   .detail-actions .spacer { flex: 1; }
 
+  /* Ручная правка фона */
+  #bgEditOverlay { z-index: 60; }
+  .bg-edit-sheet { max-width: 720px; }
+  .bg-edit-sheet .hint { color: var(--muted); font-size: 0.86rem; margin: 0 0 14px; }
+  .bg-stage {
+    position: relative; display: flex; align-items: center; justify-content: center;
+    border-radius: var(--radius); border: 1px solid var(--line); overflow: hidden;
+    background: repeating-conic-gradient(#f1e8dc 0% 25%, #fbf7f0 0% 50%) 50% / 18px 18px;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  .bg-stage canvas {
+    display: block; max-width: 100%; max-height: 46dvh; width: auto; height: auto;
+    cursor: crosshair; touch-action: none;
+  }
+  .bg-tools { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .bg-tool { flex: 1 1 150px; }
+  .bg-tool[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; box-shadow: 0 4px 14px rgba(140, 95, 60, 0.22); }
+  .bg-brush-row { display: grid; gap: 6px; margin-top: 12px; }
+  .bg-brush-row label { font-size: 0.82rem; color: var(--muted); }
+  .bg-brush-row input[type="range"] { width: 100%; accent-color: var(--accent); min-height: 32px; }
+  .bg-edit-actions { margin-top: 14px; align-items: center; }
+  .bg-edit-actions .spacer { flex: 1; }
+  #bgEditNote { margin-top: 12px; }
+
   /* Confirm dialog */
   .confirm-box {
     background: var(--surface); width: 100%; max-width: 420px; border-radius: 22px;
@@ -536,6 +560,7 @@
             <input type="checkbox" id="removeBg" disabled>
             <span>Убрать фон <small style="display:block;color:var(--muted);font-weight:400">Умное отделение вещи от фона: однотонные, градиентные и двухцветные фоны, мягкие края без цветного ореола. Если фон не распознан, фото останется прежним.</small></span>
           </label>
+          <button class="btn btn-secondary btn-sm btn-block" id="addBgManual" type="button" disabled>Поправить фон вручную</button>
           <p class="msg" id="addMsg" role="status"></p>
         </div>
         <div>
@@ -734,6 +759,36 @@
       <button class="btn btn-quiet btn-sm" id="confirmCancel" type="button">Отмена</button>
       <button class="btn btn-danger btn-sm" id="confirmOk" type="button">Подтвердить</button>
     </div>
+  </div>
+</div>
+
+<div class="overlay" id="bgEditOverlay" role="dialog" aria-modal="true" aria-labelledby="bgEditTitle">
+  <div class="sheet bg-edit-sheet" id="bgEditSheet">
+    <div class="sheet-head">
+      <h2 id="bgEditTitle">Правка фона</h2>
+      <button class="icon-btn" type="button" id="bgEditClose" aria-label="Закрыть правку фона">×</button>
+    </div>
+    <p class="hint" id="bgEditHint"></p>
+    <div class="bg-stage" id="bgEditStage">
+      <canvas id="bgEditCanvas" aria-label="Холст правки фона"></canvas>
+    </div>
+    <div class="bg-tools" role="group" aria-label="Инструмент">
+      <button class="btn btn-secondary btn-sm bg-tool" type="button" id="bgToolErase" aria-pressed="true">Стереть фон</button>
+      <button class="btn btn-secondary btn-sm bg-tool" type="button" id="bgToolRestore" aria-pressed="false">Вернуть вещь</button>
+    </div>
+    <div class="bg-brush-row">
+      <label for="bgBrush">Размер кисти: <span id="bgBrushVal">средняя</span></label>
+      <input type="range" id="bgBrush" min="1" max="5" step="1" value="3" aria-label="Размер кисти">
+    </div>
+    <div class="editor-actions bg-edit-actions">
+      <button class="btn btn-quiet btn-sm" type="button" id="bgUndo" disabled>Отменить шаг</button>
+      <button class="btn btn-quiet btn-sm" type="button" id="bgResetAuto">Вернуть автоматику</button>
+      <button class="btn btn-quiet btn-sm" type="button" id="bgResetFull">Всё фото</button>
+      <span class="spacer"></span>
+      <button class="btn btn-primary btn-sm" type="button" id="bgApply">Применить</button>
+    </div>
+    <p class="msg" id="bgEditMsg" role="status"></p>
+    <p class="note-box" id="bgEditNote" hidden></p>
   </div>
 </div>
 
@@ -1030,6 +1085,8 @@
       note: String(it.note || '').slice(0, 600),
       favorite: !!it.favorite,
       image: typeof it.image === 'string' && it.image.indexOf('data:image') === 0 ? it.image : '',
+      // исходное фото (до удаления фона) — для повторной и ручной правки фона
+      sourceImage: typeof it.sourceImage === 'string' && it.sourceImage.indexOf('data:image') === 0 ? it.sourceImage : '',
       createdAt: Number(it.createdAt) || Date.now(),
       updatedAt: Number(it.updatedAt) || Number(it.createdAt) || Date.now()
     };
@@ -1348,8 +1405,9 @@
     return 'Не получилось убрать фон — оставили фото как есть.';
   }
 
-  // Возвращает { ok, canvas } — вырезку 4:5 с прозрачным фоном и мягкими краями
-  function removeBackgroundFromCanvas(sourceCanvas) {
+  // Строит маску «что оставить» по снимку: 255 — вещь, 0 — фон. Размер = размеру снимка.
+  // Возвращает { ok, mask, core, bgFrac, fgFrac, lowConfidence } либо { ok: false, reason }.
+  function computeBackgroundMask(sourceCanvas) {
     var w = sourceCanvas.width, h = sourceCanvas.height, n = w * h;
     if (w < 16 || h < 16) return { ok: false, reason: 'tiny' };
     var sctx = sourceCanvas.getContext('2d', { willReadFrequently: true });
@@ -1384,10 +1442,10 @@
     }
 
     if (sampleIdx.length < 12) {
-      // Кайма прозрачна — фон уже убран: подрезаем пустые поля и вписываем в 4:5
-      var pre = composeCutout(sourceCanvas, contentBBox(data, w, h));
-      if (pre) return { ok: true, canvas: pre, frac: 1, fgFrac: 1, already: true, lowConfidence: false };
-      return { ok: false, reason: 'empty' };
+      // Кайма прозрачна — фон уже убран: оставляем прозрачность снимка как есть
+      var keep = new Uint8Array(n), kept = 0;
+      for (var kq = 0; kq < n; kq++) { keep[kq] = srcAlpha[kq]; if (srcAlpha[kq] >= 24) kept++; }
+      return { ok: true, mask: keep, core: null, already: true, bgFrac: 1 - kept / n, fgFrac: kept / n, spread: 0, lowConfidence: false };
     }
 
     // 2. Модель фона: до четырёх кластеров цвета в Lab (однотонный, градиентный, двухцветный)
@@ -1491,19 +1549,29 @@
       t = t * t * (3 - 2 * t);
       outAlpha[a2] = Math.round(t * 255);
     }
+    return { ok: true, mask: outAlpha, core: fg, bgFrac: bgFrac, fgFrac: fgFrac, spread: spread, lowConfidence: spread > 18 };
+  }
 
+  // Собирает вырезку из пикселей px (цвет + прозрачность в альфа-канале): чистит цветной ореол
+  // у краёв, обрезает пустые поля и вписывает вещь в кадр 4:5. core — необязательная карта
+  // «точно вещь»; без неё ядром считаются полностью непрозрачные пиксели.
+  function composeCutoutFromData(px, w, h, core) {
+    var n = w * h;
     // 7. Очистка цвета краёв: тянем цвет из глубины вещи, чтобы не было светлого ореола
     var rgbR = new Float32Array(n), rgbG = new Float32Array(n), rgbB = new Float32Array(n);
     var settled = new Uint8Array(n);
     var edgePixels = [];
     for (var c7 = 0; c7 < n; c7++) {
       var oc = c7 * 4;
-      rgbR[c7] = data[oc]; rgbG[c7] = data[oc + 1]; rgbB[c7] = data[oc + 2];
-      if (outAlpha[c7] === 0) continue;
+      rgbR[c7] = px[oc]; rgbG[c7] = px[oc + 1]; rgbB[c7] = px[oc + 2];
+      if (!px[oc + 3]) continue;
       var x3 = c7 % w, y3 = (c7 - x3) / w;
-      var core = fg[c7] && x3 > 0 && y3 > 0 && x3 < w - 1 && y3 < h - 1 &&
-        fg[c7 - 1] && fg[c7 + 1] && fg[c7 - w] && fg[c7 + w];
-      if (core) settled[c7] = 1; else edgePixels.push(c7);
+      var inner = x3 > 0 && y3 > 0 && x3 < w - 1 && y3 < h - 1;
+      var solid;
+      if (core) solid = inner && core[c7] && core[c7 - 1] && core[c7 + 1] && core[c7 - w] && core[c7 + w];
+      else solid = inner && px[oc + 3] >= 250 && px[(c7 - 1) * 4 + 3] >= 250 && px[(c7 + 1) * 4 + 3] >= 250 &&
+        px[(c7 - w) * 4 + 3] >= 250 && px[(c7 + w) * 4 + 3] >= 250;
+      if (solid) settled[c7] = 1; else edgePixels.push(c7);
     }
     if (edgePixels.length) {
       for (var pass = 0; pass < 5; pass++) {
@@ -1539,20 +1607,358 @@
     var od = outData.data;
     for (var oi = 0; oi < n; oi++) {
       var oo = oi * 4;
-      if (!outAlpha[oi]) continue;
+      if (!px[oo + 3]) continue;
       od[oo] = Math.round(rgbR[oi]);
       od[oo + 1] = Math.round(rgbG[oi]);
       od[oo + 2] = Math.round(rgbB[oi]);
-      od[oo + 3] = outAlpha[oi];
+      od[oo + 3] = px[oo + 3];
     }
     octx.putImageData(outData, 0, 0);
 
     // 9. Обрезаем пустые поля и вписываем вещь в кадр 4:5
     var bbox = contentBBox(od, w, h);
-    if (!bbox) return { ok: false, reason: 'empty' };
-    var finalCanvas = composeCutout(out, bbox);
-    if (!finalCanvas) return { ok: false, reason: 'empty' };
-    return { ok: true, canvas: finalCanvas, frac: bgFrac, fgFrac: fgFrac, quality: spread, lowConfidence: spread > 18 };
+    if (!bbox) return null;
+    return composeCutout(out, bbox);
+  }
+
+  // Автоматическое удаление фона: маска по снимку, затем сборка вырезки 4:5.
+  // Возвращает { ok, canvas } либо { ok: false, reason }.
+  function removeBackgroundFromCanvas(sourceCanvas) {
+    var w = sourceCanvas.width, h = sourceCanvas.height, n = w * h;
+    var m = computeBackgroundMask(sourceCanvas);
+    if (!m || !m.ok) return m || { ok: false, reason: 'empty' };
+    var imgData;
+    try { imgData = sourceCanvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h); } catch (e) { return { ok: false, reason: 'tainted' }; }
+    var px = new Uint8ClampedArray(imgData.data);
+    for (var i = 0; i < n; i++) px[i * 4 + 3] = m.mask[i];
+    var canvas = composeCutoutFromData(px, w, h, m.core);
+    if (!canvas) return { ok: false, reason: 'empty' };
+    return {
+      ok: true, canvas: canvas, mask: m.mask, core: m.core,
+      frac: m.bgFrac, fgFrac: m.fgFrac, quality: m.spread,
+      lowConfidence: m.lowConfidence, already: !!m.already
+    };
+  }
+
+  /* ---------- Ручная правка фона кистью ---------- */
+  // Радиусы кисти — доли меньшей стороны снимка
+  var BG_BRUSH = [0.012, 0.025, 0.042, 0.07, 0.11];
+  var BG_BRUSH_NAMES = ['очень тонкая', 'тонкая', 'средняя', 'широкая', 'очень широкая'];
+  var BG_UNDO_LIMIT = 6;
+  var bgEd = null;
+
+  // Маска по прозрачности готового снимка (пиксель в пиксель с альфа-каналом)
+  function alphaMaskOf(canvas) {
+    var w = canvas.width, h = canvas.height, n = w * h;
+    var d;
+    try { d = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data; }
+    catch (e) { return new Uint8Array(n); }
+    var m = new Uint8Array(n);
+    for (var i = 0; i < n; i++) m[i] = d[i * 4 + 3];
+    return m;
+  }
+
+  function bgEdSetMsg(text, ok) {
+    var el = $('bgEditMsg');
+    if (!el) return;
+    el.textContent = text || '';
+    el.className = 'msg' + (ok ? ' ok' : '');
+  }
+
+  // Открывает редактор маски. cfg = { source, mask, auto, title, hint, note, onApply(cutout, mask) }
+  function openBgEditor(cfg) {
+    var src = cfg.source, w = src.width, h = src.height, n = w * h;
+    var srcData;
+    try { srcData = src.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data; }
+    catch (e) { toast('Не удалось открыть фото для правки', 'error'); return false; }
+    var px = new Uint8ClampedArray(srcData);
+    var known = new Uint8Array(n), unknownCount = 0;
+    for (var i = 0; i < n; i++) {
+      if (px[i * 4 + 3] >= 24) known[i] = 1;
+      else { px[i * 4 + 3] = 0; unknownCount++; }
+    }
+    var initial = cfg.mask && cfg.mask.length === n ? Uint8Array.from(cfg.mask) : alphaMaskOf(src);
+    for (var i2 = 0; i2 < n; i2++) px[i2 * 4 + 3] = initial[i2];
+
+    var layer = document.createElement('canvas');
+    layer.width = w; layer.height = h;
+    var layerCtx = layer.getContext('2d');
+    var view = $('bgEditCanvas');
+    view.width = w; view.height = h;
+
+    bgEd = {
+      cfg: cfg, w: w, h: h, n: n, px: px, known: known, unknownCount: unknownCount,
+      initial: initial, auto: cfg.auto && cfg.auto.length === n ? Uint8Array.from(cfg.auto) : null,
+      undo: [], tool: 'erase', brush: 2, stroke: null, busy: false,
+      prevOverflow: document.body.style.overflow,
+      layer: layer, layerCtx: layerCtx, layerData: layerCtx.createImageData(w, h),
+      view: view, viewCtx: view.getContext('2d')
+    };
+
+    $('bgEditTitle').textContent = cfg.title || 'Правка фона';
+    $('bgEditHint').textContent = cfg.hint || 'Проведите по фону, чтобы стереть его. Переключите «Вернуть вещь» и проведите по участку, который стёрли лишнее. Клетчатый фон — это прозрачность.';
+    var noteEl = $('bgEditNote');
+    noteEl.textContent = cfg.note || '';
+    noteEl.hidden = !cfg.note;
+    $('bgResetAuto').hidden = !bgEd.auto;
+    $('bgApply').disabled = false;
+    $('bgBrush').value = String(bgEd.brush + 1);
+    $('bgBrushVal').textContent = BG_BRUSH_NAMES[bgEd.brush];
+    bgEdSetTool('erase');
+    bgEdSetMsg('');
+    bgEdUpdateUndo();
+    $('bgEditOverlay').classList.add('open');
+    document.body.style.overflow = 'hidden';
+    bgEdFlush(null);
+    bgEdFitStage();
+    if (window.requestAnimationFrame) window.requestAnimationFrame(bgEdFitStage);
+    return true;
+  }
+
+  function closeBgEditor() {
+    if (!bgEd) return;
+    var prev = bgEd.prevOverflow;
+    bgEd = null;
+    var overlay = $('bgEditOverlay');
+    if (overlay) overlay.classList.remove('open');
+    var stage = $('bgEditStage');
+    if (stage) stage.style.width = '';
+    document.body.style.overflow = prev || '';
+  }
+
+  function bgEdSetTool(tool) {
+    if (!bgEd) return;
+    bgEd.tool = tool;
+    $('bgToolErase').setAttribute('aria-pressed', tool === 'erase' ? 'true' : 'false');
+    $('bgToolRestore').setAttribute('aria-pressed', tool === 'restore' ? 'true' : 'false');
+  }
+
+  // Рамка холста точно по картинке, чтобы вокруг не было «лишней» прозрачности
+  function bgEdFitStage() {
+    var e = bgEd, stage = $('bgEditStage');
+    if (!e || !stage) return;
+    stage.style.width = 'auto';
+    var wpx = e.view.getBoundingClientRect().width;
+    if (wpx > 0) stage.style.width = (Math.ceil(wpx) + 2) + 'px';
+  }
+
+  // Перерисовка части холста: box = { x0, y0, x1, y1 } либо null — весь холст
+  function bgEdFlush(box) {
+    var e = bgEd;
+    if (!e) return;
+    var x0 = 0, y0 = 0, x1 = e.w - 1, y1 = e.h - 1;
+    if (box) {
+      x0 = Math.max(0, box.x0); y0 = Math.max(0, box.y0);
+      x1 = Math.min(e.w - 1, box.x1); y1 = Math.min(e.h - 1, box.y1);
+    }
+    if (x1 < x0 || y1 < y0) return;
+    var rw = x1 - x0 + 1, rh = y1 - y0 + 1;
+    for (var y = y0; y <= y1; y++) {
+      var start = (y * e.w + x0) * 4;
+      e.layerData.data.set(e.px.subarray(start, start + rw * 4), start);
+    }
+    e.layerCtx.putImageData(e.layerData, 0, 0, x0, y0, rw, rh);
+    e.viewCtx.clearRect(x0, y0, rw, rh);
+    e.viewCtx.drawImage(e.layer, x0, y0, rw, rh, x0, y0, rw, rh);
+  }
+
+  function bgEdSnapshot() {
+    var e = bgEd, a = new Uint8Array(e.n);
+    for (var i = 0; i < e.n; i++) a[i] = e.px[i * 4 + 3];
+    return a;
+  }
+  function bgEdUpdateUndo() {
+    if (!bgEd) return;
+    $('bgUndo').disabled = bgEd.undo.length === 0;
+  }
+  function bgEdPushUndo() {
+    var e = bgEd;
+    if (!e) return;
+    if (e.undo.length >= BG_UNDO_LIMIT) e.undo.shift();
+    e.undo.push(bgEdSnapshot());
+    bgEdUpdateUndo();
+  }
+  function bgEdApplyAlpha(alpha) {
+    var e = bgEd;
+    if (!e) return;
+    for (var i = 0; i < e.n; i++) e.px[i * 4 + 3] = alpha[i];
+    bgEdFlush(null);
+  }
+  function bgEdUndo() {
+    var e = bgEd;
+    if (!e || !e.undo.length) return;
+    bgEdApplyAlpha(e.undo.pop());
+    bgEdUpdateUndo();
+    bgEdSetMsg('');
+  }
+  // kind: 'auto' — вернуть автоматическую маску, 'full' — показать фото целиком
+  function bgEdResetTo(kind) {
+    var e = bgEd;
+    if (!e) return;
+    bgEdPushUndo();
+    if (kind === 'auto' && e.auto) {
+      bgEdApplyAlpha(e.auto);
+      bgEdSetMsg('Вернули автоматический вариант — можно поправить заново.');
+      return;
+    }
+    for (var i = 0; i < e.n; i++) e.px[i * 4 + 3] = 255;
+    if (e.unknownCount) bgEdFillUnknown({ x0: 0, y0: 0, x1: e.w - 1, y1: e.h - 1 });
+    bgEdFlush(null);
+    bgEdSetMsg('Показали фото целиком — стирайте фон кистью.');
+  }
+
+  // Цвет для восстановленного участка, у которого нет исходных пикселей:
+  // берём среднее известных соседей
+  function bgEdFillPixel(idx) {
+    var e = bgEd, w = e.w, h = e.h, px = e.px, known = e.known;
+    var x = idx % w, y = (idx - x) / w;
+    var sr = 0, sg = 0, sb = 0, cnt = 0;
+    for (var oy = -1; oy <= 1; oy++) {
+      var ny = y + oy;
+      if (ny < 0 || ny >= h) continue;
+      for (var ox = -1; ox <= 1; ox++) {
+        if (!ox && !oy) continue;
+        var nx = x + ox;
+        if (nx < 0 || nx >= w) continue;
+        var ni = ny * w + nx;
+        if (!known[ni]) continue;
+        var no = ni * 4;
+        sr += px[no]; sg += px[no + 1]; sb += px[no + 2]; cnt++;
+      }
+    }
+    if (!cnt) return false;
+    var o = idx * 4;
+    px[o] = Math.round(sr / cnt); px[o + 1] = Math.round(sg / cnt); px[o + 2] = Math.round(sb / cnt);
+    known[idx] = 1;
+    return true;
+  }
+  // Заполняет цветом восстановленные участки, у которых исходных пикселей нет
+  function bgEdFillUnknown(box) {
+    var e = bgEd;
+    if (!e || !e.unknownCount || !box) return false;
+    var w = e.w, h = e.h, px = e.px, known = e.known;
+    var x0 = Math.max(0, box.x0 | 0), y0 = Math.max(0, box.y0 | 0);
+    var x1 = Math.min(w - 1, box.x1 | 0), y1 = Math.min(h - 1, box.y1 | 0);
+    if (x1 < x0 || y1 < y0) return false;
+    var pending = [];
+    for (var y = y0; y <= y1; y++) {
+      for (var x = x0; x <= x1; x++) {
+        var i = y * w + x;
+        if (!known[i] && px[i * 4 + 3] > 0) pending.push(i);
+      }
+    }
+    if (!pending.length) return false;
+    var queue = new Int32Array(pending.length), qh = 0, qt = 0;
+    for (var p = 0; p < pending.length; p++) {
+      if (bgEdFillPixel(pending[p])) queue[qt++] = pending[p];
+    }
+    while (qh < qt) {
+      var cur = queue[qh++];
+      var cx = cur % w, cy = (cur - cx) / w;
+      for (var oy = -1; oy <= 1; oy++) {
+        var ny = cy + oy;
+        if (ny < y0 || ny > y1) continue;
+        for (var ox = -1; ox <= 1; ox++) {
+          var nx = cx + ox;
+          if (nx < x0 || nx > x1) continue;
+          var ni = ny * w + nx;
+          if (known[ni] || px[ni * 4 + 3] === 0) continue;
+          if (bgEdFillPixel(ni)) queue[qt++] = ni;
+        }
+      }
+    }
+    return qt > 0;
+  }
+
+  // Мягкий мазок кистью в точке (cx, cy); возвращает изменённый прямоугольник
+  function bgEdStamp(cx, cy) {
+    var e = bgEd;
+    var r = Math.max(3, BG_BRUSH[e.brush] * Math.min(e.w, e.h));
+    var erase = e.tool === 'erase';
+    var w = e.w, px = e.px;
+    var inner = r * 0.62; // плотное ядро: за один проход стирает/возвращает полностью
+    var x0 = Math.max(0, Math.floor(cx - r)), x1 = Math.min(w - 1, Math.ceil(cx + r));
+    var y0 = Math.max(0, Math.floor(cy - r)), y1 = Math.min(e.h - 1, Math.ceil(cy + r));
+    if (x1 < x0 || y1 < y0) return null;
+    for (var y = y0; y <= y1; y++) {
+      var dy = y - cy;
+      for (var x = x0; x <= x1; x++) {
+        var dx = x - cx;
+        var d = Math.sqrt(dx * dx + dy * dy);
+        if (d >= r) continue;
+        var a;
+        if (d <= inner) a = 1;
+        else { var tt = (r - d) / (r - inner); a = tt * tt * (3 - 2 * tt); }
+        var ai = (y * w + x) * 4 + 3;
+        var cur = px[ai];
+        var next = erase ? cur * (1 - a) : cur + (255 - cur) * a;
+        next = next < 0 ? 0 : next > 255 ? 255 : Math.round(next);
+        if (next === cur) continue;
+        px[ai] = next;
+      }
+    }
+    return { x0: x0, y0: y0, x1: x1, y1: y1 };
+  }
+  function bgEdUnion(a, b) {
+    if (!b) return a;
+    if (!a) return { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 };
+    if (b.x0 < a.x0) a.x0 = b.x0;
+    if (b.y0 < a.y0) a.y0 = b.y0;
+    if (b.x1 > a.x1) a.x1 = b.x1;
+    if (b.y1 > a.y1) a.y1 = b.y1;
+    return a;
+  }
+  function bgEdStrokeTo(cx, cy) {
+    var e = bgEd, s = e && e.stroke;
+    if (!s) return;
+    var r = Math.max(3, BG_BRUSH[e.brush] * Math.min(e.w, e.h));
+    var dx = cx - s.x, dy = cy - s.y;
+    var dist = Math.sqrt(dx * dx + dy * dy);
+    var steps = Math.max(1, Math.ceil(dist / Math.max(1, r * 0.4)));
+    var box = null;
+    for (var k = 1; k <= steps; k++) {
+      var t = k / steps;
+      box = bgEdUnion(box, bgEdStamp(s.x + dx * t, s.y + dy * t));
+    }
+    s.x = cx; s.y = cy;
+    if (box) { s.box = bgEdUnion(s.box, box); bgEdFlush(box); }
+  }
+  function bgEdPoint(ev) {
+    var e = bgEd;
+    if (!e) return null;
+    var rect = e.view.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    return { x: (ev.clientX - rect.left) * e.w / rect.width, y: (ev.clientY - rect.top) * e.h / rect.height };
+  }
+  function bgEdEndStroke() {
+    var e = bgEd;
+    if (!e || !e.stroke) return;
+    var s = e.stroke;
+    e.stroke = null;
+    if (s.box && e.tool === 'restore' && e.unknownCount) {
+      if (bgEdFillUnknown(s.box)) bgEdFlush(s.box);
+    }
+  }
+  async function bgEdApply() {
+    var e = bgEd;
+    if (!e || e.busy) return;
+    var out = composeCutoutFromData(e.px, e.w, e.h, null);
+    if (!out) {
+      bgEdSetMsg('Ничего не осталось: верните вещь кистью «Вернуть вещь» или нажмите «Всё фото».');
+      return;
+    }
+    var mask = new Uint8Array(e.n);
+    for (var i = 0; i < e.n; i++) mask[i] = e.px[i * 4 + 3];
+    var cb = e.cfg && e.cfg.onApply;
+    e.busy = true;
+    $('bgApply').disabled = true;
+    bgEdSetMsg('Собираем вырезку…');
+    await nextPaint();
+    closeBgEditor();
+    if (cb) {
+      try { await cb(out, mask); }
+      catch (err) { toast('Не удалось применить правку фона', 'error'); }
+    }
   }
 
   /* ---------- Формы: селекты ---------- */
@@ -1765,6 +2171,7 @@
         '<div class="detail-actions">' +
           '<button class="btn btn-primary btn-sm" type="button" id="detailSave">Сохранить изменения</button>' +
           (it.image ? '<button class="btn btn-secondary btn-sm" type="button" id="detailBg">Убрать фон</button>' : '') +
+          (it.image ? '<button class="btn btn-secondary btn-sm" type="button" id="detailBgManual">Поправить фон</button>' : '') +
           '<button class="btn btn-quiet btn-sm" type="button" id="detailClose2">Закрыть</button>' +
           '<span class="spacer"></span>' +
           '<button class="btn btn-danger btn-sm" type="button" id="detailDelete">Удалить</button>' +
@@ -1830,7 +2237,8 @@
       $('detailMsg').className = 'msg';
       try {
         await nextPaint();
-        var img = await loadDataUrlImage(cur.image);
+        // если сохранено исходное фото — работаем с ним: так фон убирается без потерь
+        var img = await loadDataUrlImage(cur.sourceImage || cur.image);
         var c = document.createElement('canvas');
         c.width = img.naturalWidth; c.height = img.naturalHeight;
         c.getContext('2d').drawImage(img, 0, 0);
@@ -1858,6 +2266,59 @@
         $('detailMsg').className = 'msg';
         btn.disabled = false;
         btn.textContent = 'Убрать фон';
+      }
+    });
+    if ($('detailBgManual')) $('detailBgManual').addEventListener('click', async function () {
+      var cur = getItem(id);
+      if (!cur || !cur.image) return;
+      var btn = this;
+      btn.disabled = true;
+      $('detailMsg').textContent = 'Готовим правку фона…';
+      $('detailMsg').className = 'msg';
+      try {
+        await nextPaint();
+        var fromSource = !!cur.sourceImage;
+        var img = await loadDataUrlImage(fromSource ? cur.sourceImage : cur.image);
+        var c = document.createElement('canvas');
+        c.width = img.naturalWidth; c.height = img.naturalHeight;
+        c.getContext('2d').drawImage(img, 0, 0);
+        var auto = null, initial;
+        if (fromSource) {
+          var r = computeBackgroundMask(c);
+          auto = r && r.ok ? r.mask : null;
+          initial = auto ? Uint8Array.from(auto) : alphaMaskOf(c);
+        } else {
+          initial = alphaMaskOf(c);
+        }
+        $('detailMsg').textContent = '';
+        openBgEditor({
+          source: c,
+          mask: initial,
+          auto: auto,
+          title: 'Правка фона',
+          note: !fromSource
+            ? 'Исходное фото этой вещи не сохранено, поэтому вернуть можно только то, что осталось на снимке. Чтобы получить исходник — добавьте вещь заново с тем же фото.'
+            : (auto ? '' : 'Автоматика не смогла отделить вещь от фона, поэтому показали исходное фото целиком: проведите кистью по фону вручную. Если стёрли лишнее — нажмите «Вернуть вещь».'),
+          onApply: async function (cutout) {
+            var cur2 = getItem(id);
+            if (!cur2) return;
+            cur2.image = cutout.toDataURL('image/png');
+            cur2.updatedAt = Date.now();
+            delete imgInfoCache[cur2.id];
+            var saved = await persistItem(cur2);
+            var ph = $('detailSheet').querySelector('.detail-photo');
+            if (ph) ph.innerHTML = '<img src="' + cur2.image + '" alt="Фото: ' + esc(cur2.name) + '">';
+            renderChips(); renderWardrobe();
+            $('detailMsg').textContent = saved ? 'Фон поправлен — фото обновлено' : 'Фон поправлен, но не сохранилось';
+            $('detailMsg').className = 'msg' + (saved ? ' ok' : '');
+            toast('Фон поправлен');
+          }
+        });
+      } catch (e) {
+        $('detailMsg').textContent = 'Не удалось открыть правку фона';
+        $('detailMsg').className = 'msg';
+      } finally {
+        btn.disabled = false;
       }
     });
     $('dName').addEventListener('input', function () {
@@ -1894,10 +2355,11 @@
     $('addMsg').textContent = '';
     $('addMsg').className = 'msg';
     if (!keepPhoto) {
-      addDraft = { sourceImage: null, sourceUrl: '', baseCanvas: null, baseDataUrl: '', processedDataUrl: '', autoColor: NO_COLOR, bgApplied: false, busy: false };
+      addDraft = { sourceImage: null, sourceUrl: '', baseCanvas: null, baseDataUrl: '', processedDataUrl: '', autoColor: NO_COLOR, bgApplied: false, busy: false, mask: null };
       $('addPreviewFrame').innerHTML = '<div class="preview-empty">Фото ещё не выбрано</div>';
       $('removeBg').checked = false;
       $('removeBg').disabled = true;
+      $('addBgManual').disabled = true;
       $('bgRow').classList.add('off');
       $('addFormHint').textContent = 'Выберите фото — цвет определится автоматически, а поля можно поправить ниже.';
       $('addEditor').classList.remove('has-photo');
@@ -1922,9 +2384,11 @@
       addDraft.baseDataUrl = canvasToJpegDataUrl(canvas, JPEG_Q);
       addDraft.processedDataUrl = addDraft.baseDataUrl;
       addDraft.bgApplied = false;
+      addDraft.mask = null;
       setAddPreview(addDraft.baseDataUrl);
       $('addEditor').classList.add('has-photo');
       $('removeBg').disabled = false;
+      $('addBgManual').disabled = false;
       $('removeBg').checked = false;
       $('bgRow').classList.remove('off');
       var color = detectColor(canvas);
@@ -1971,6 +2435,7 @@
       }
       addDraft.processedDataUrl = res.canvas.toDataURL('image/png');
       addDraft.bgApplied = true;
+      addDraft.mask = res.mask;
       setAddPreview(addDraft.processedDataUrl);
       // цвет определяем уже по самой вещи, без фона
       var color = detectColor(res.canvas);
@@ -1979,8 +2444,8 @@
         addDraft.autoColor = color;
       }
       $('addMsg').textContent = res.lowConfidence
-        ? 'Фон убран, но кайма снимка неоднородная — проверьте края. Если что-то не так, снимите галочку.'
-        : 'Фон убран. Если края выглядят неаккуратно — снимите галочку, фото вернётся в исходном виде.';
+        ? 'Фон убран, но кайма снимка неоднородная — проверьте края. Если что-то не так, поправьте фон вручную или снимите галочку.'
+        : 'Фон убран. Если края выглядят неаккуратно — поправьте фон вручную кистью или снимите галочку, фото вернётся в исходном виде.';
       $('addMsg').className = 'msg ok';
     } catch (e) {
       $('removeBg').checked = false;
@@ -1992,6 +2457,52 @@
     } finally {
       addDraft.busy = false;
       $('removeBg').disabled = false;
+    }
+  }
+  // Ручная правка фона в форме добавления: исходное фото сохраняется, поэтому любой мазок можно отменить
+  async function openAddBgEditor() {
+    if (addDraft.busy || !addDraft.baseCanvas) return;
+    addDraft.busy = true;
+    $('addBgManual').disabled = true;
+    $('addMsg').textContent = 'Готовим правку фона…';
+    $('addMsg').className = 'msg';
+    try {
+      await nextPaint();
+      var source = addDraft.baseCanvas;
+      var res = computeBackgroundMask(source);
+      var auto = res && res.ok ? res.mask : null;
+      var n = source.width * source.height;
+      var initial = addDraft.mask && addDraft.mask.length === n ? addDraft.mask : (auto || alphaMaskOf(source));
+      $('addMsg').textContent = '';
+      openBgEditor({
+        source: source,
+        mask: initial,
+        auto: auto,
+        title: 'Правка фона',
+        note: res && !res.ok && res.reason === 'coverage'
+          ? 'Автоматика не смогла отделить вещь от фона. Показали фото целиком: проведите кистью по фону вручную. Если вещь стёрлась лишним — нажмите «Вернуть вещь».'
+          : '',
+        onApply: async function (cutout, mask) {
+          addDraft.mask = mask;
+          addDraft.processedDataUrl = cutout.toDataURL('image/png');
+          addDraft.bgApplied = true;
+          $('removeBg').checked = true;
+          setAddPreview(addDraft.processedDataUrl);
+          var color = detectColor(cutout);
+          if ($('addColor').value === addDraft.autoColor || $('addColor').value === NO_COLOR) {
+            $('addColor').value = color;
+            addDraft.autoColor = color;
+          }
+          $('addMsg').textContent = 'Фон поправлен вручную — фото обновлено.';
+          $('addMsg').className = 'msg ok';
+        }
+      });
+    } catch (e) {
+      $('addMsg').textContent = 'Не удалось открыть правку фона.';
+      $('addMsg').className = 'msg';
+    } finally {
+      addDraft.busy = false;
+      $('addBgManual').disabled = !addDraft.baseCanvas;
     }
   }
   async function saveNewItem() {
@@ -2022,6 +2533,8 @@
       note: $('addNote').value.trim(),
       favorite: $('addFav').checked,
       image: addDraft.processedDataUrl || addDraft.baseDataUrl,
+      // исходное фото храним, чтобы фон можно было переделать и поправить без потерь
+      sourceImage: addDraft.bgApplied ? addDraft.baseDataUrl : '',
       createdAt: now, updatedAt: now
     });
     items.unshift(item);
@@ -2536,7 +3049,7 @@
         return {
           id: it.id, name: it.name, category: it.category, season: it.season, color: it.color,
           brand: it.brand, size: it.size, note: it.note, favorite: it.favorite,
-          image: it.image, createdAt: it.createdAt, updatedAt: it.updatedAt
+          image: it.image, sourceImage: it.sourceImage || '', createdAt: it.createdAt, updatedAt: it.updatedAt
         };
       }),
       outfits: outfits.map(function (o) {
@@ -2706,12 +3219,52 @@
       if (this.checked) applyBgRemoval();
       else {
         addDraft.bgApplied = false;
+        addDraft.mask = null;
         addDraft.processedDataUrl = addDraft.baseDataUrl;
         if (addDraft.baseDataUrl) setAddPreview(addDraft.baseDataUrl);
         $('addMsg').textContent = 'Фон оставлен как на исходном фото.';
         $('addMsg').className = 'msg';
       }
     });
+    $('addBgManual').addEventListener('click', openAddBgEditor);
+
+    /* --- ручная правка фона --- */
+    var bgCanvas = $('bgEditCanvas');
+    bgCanvas.addEventListener('pointerdown', function (ev) {
+      if (!bgEd || bgEd.busy) return;
+      ev.preventDefault();
+      var p = bgEdPoint(ev);
+      if (!p) return;
+      try { if (bgCanvas.setPointerCapture) bgCanvas.setPointerCapture(ev.pointerId); } catch (err) { /* ignore */ }
+      bgEdPushUndo();
+      bgEd.stroke = { x: p.x, y: p.y, box: null };
+      var box = bgEdStamp(p.x, p.y);
+      if (box) { bgEd.stroke.box = box; bgEdFlush(box); }
+      bgEdSetMsg('');
+    });
+    bgCanvas.addEventListener('pointermove', function (ev) {
+      if (!bgEd || bgEd.busy || !bgEd.stroke) return;
+      ev.preventDefault();
+      var p = bgEdPoint(ev);
+      if (p) bgEdStrokeTo(p.x, p.y);
+    });
+    bgCanvas.addEventListener('pointerup', bgEdEndStroke);
+    bgCanvas.addEventListener('pointercancel', bgEdEndStroke);
+    $('bgToolErase').addEventListener('click', function () { bgEdSetTool('erase'); });
+    $('bgToolRestore').addEventListener('click', function () { bgEdSetTool('restore'); });
+    $('bgBrush').addEventListener('input', function () {
+      if (!bgEd) return;
+      var v = Math.max(1, Math.min(BG_BRUSH.length, Number(this.value) || 3)) - 1;
+      bgEd.brush = v;
+      $('bgBrushVal').textContent = BG_BRUSH_NAMES[v];
+    });
+    $('bgUndo').addEventListener('click', bgEdUndo);
+    $('bgResetAuto').addEventListener('click', function () { bgEdResetTo('auto'); });
+    $('bgResetFull').addEventListener('click', function () { bgEdResetTo('full'); });
+    $('bgApply').addEventListener('click', bgEdApply);
+    $('bgEditClose').addEventListener('click', closeBgEditor);
+    window.addEventListener('resize', bgEdFitStage);
+    window.addEventListener('orientationchange', bgEdFitStage);
     $('addSave').addEventListener('click', saveNewItem);
     $('addClear').addEventListener('click', function () {
       resetAddForm(false);
@@ -2842,6 +3395,7 @@
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape') {
         if ($('confirmOverlay').classList.contains('open')) closeConfirm(false);
+        else if ($('bgEditOverlay').classList.contains('open')) closeBgEditor();
         else if ($('detailOverlay').classList.contains('open')) closeDetail();
       }
     });
