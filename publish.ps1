@@ -1,4 +1,4 @@
-param(
+﻿param(
   [string]$Message = ''
 )
 # Публикует гардероб на GitHub Pages:
